@@ -37,7 +37,7 @@
     │       ├── auth/                _crypto.js, register.js, login.js, me.js, logout.js
     │       ├── game/                unlock.js, load.js, campaign-clear.js
     │       ├── online/              _auth.js, create.js, join.js, leave.js, list.js,
-    │       │                        room.js, select-tank.js, start.js, submit-state.js
+    │       │                        room.js, select-tank.js, start.js, submit-state.js, exit-game.js
     │       └── admin/               _helpers.js, users.js, user.js
     └── migrations/
         ├── 0001_init.sql            users / user_saves / match_records / sessions
@@ -218,6 +218,7 @@ const UNLOCK_ORDER = [
 | POST | `/api/online/select-tank` | 房主：`{roomId, tank?, mapId?}`；客机：`{roomId, tank}`；服务端校验坦克已解锁与地图白名单 |
 | POST | `/api/online/start` | 房主开始游戏（双方必须都已选坦克） |
 | POST | `/api/online/submit-state` | 提交完整状态；仅轮到自己/房主初始化可提交；`current_team` 与 `winner` 由服务端按提交者阵营与基地血量推导，`move_count` 乐观锁防并发 |
+| POST | `/api/online/exit-game` | 对局中任一方退出本局：房间 `playing → selecting`，清空 `state_json`/回合/已选坦克，保留双方成员，双方回到房间（`online.html?room=XXXX`） |
 
 联机状态里的 `currentTeam`/`winner` 由服务端覆盖，前端以服务端返回的 `winner` 为准。
 

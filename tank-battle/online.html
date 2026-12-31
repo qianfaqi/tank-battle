@@ -73,7 +73,10 @@ button:active{transform:scale(.96);}
   <!-- ============ 视图：房间详情 ============ -->
   <div id="view-room" style="display:none;">
     <div class="panel">
-      <h2 style="margin-top:0;">🎮 房间号：<span id="room-id-display" style="color:var(--gold);letter-spacing:4px;">-------</span></h2>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap;">
+        <h2 style="margin:0;">🎮 房间号：<span id="room-id-display" style="color:var(--gold);letter-spacing:4px;">-------</span></h2>
+        <button class="btn-outline btn-sm" id="btn-room-exit" onclick="leaveRoom()">🚪 退出房间</button>
+      </div>
       <div class="info-grid">
         <div><span class="k">房主：</span><span class="v" id="room-host">-</span></div>
         <div><span class="k">对手：</span><span class="v" id="room-guest">-</span></div>
@@ -95,14 +98,12 @@ button:active{transform:scale(.96);}
       </div>
       <div class="row">
         <button class="btn-gold" style="flex:1;" id="btn-start" onclick="startBattle()" disabled>▶ 开始战斗</button>
-        <button class="btn-outline" onclick="leaveRoom()">🚪 离开</button>
       </div>
     </div>
     <div id="guest-panel" style="display:none;">
       <div class="panel" style="text-align:center;color:var(--text2);font-size:.85rem;">
         ⏳ 等待房主开始战斗...<br><span style="font-size:.72rem;">（双方都选好坦克后房主即可开始）</span>
       </div>
-      <button class="btn-outline" onclick="leaveRoom()">🚪 离开房间</button>
     </div>
   </div>
 </div>
@@ -198,6 +199,9 @@ async function boot() {
     $('lobby-user').textContent = currentUser.username;
     loadRoomList();
     setInterval(loadRoomList, 2500);
+    // 从对局退出回来时带 ?room=XXX，直接进房间
+    const roomParam = new URLSearchParams(location.search).get('room');
+    if (roomParam) enterRoom(roomParam.trim().toUpperCase());
   } catch (e) {
     toast('登录已过期，请重新登录', true);
     setTimeout(goHome, 1500);
@@ -268,6 +272,7 @@ function enterRoom(roomId) {
   myTank = null;
   myMapId = null;
   $('room-id-display').textContent = roomId;
+  try { history.replaceState(null, '', 'online.html?room=' + encodeURIComponent(roomId)); } catch (e) {}
   refreshRoom();
   if (pollTimer) clearInterval(pollTimer);
   pollTimer = setInterval(refreshRoom, 2000);
@@ -315,7 +320,11 @@ async function refreshRoom() {
     renderTankList(isHost);
     renderRoomControls(isHost, room);
   } catch (e) {
-    // 静默
+    const msg = (e && e.message) || '';
+    if (msg.indexOf('房间不存在') >= 0 || msg.indexOf('不是成员') >= 0 || msg.indexOf('过期') >= 0) {
+      toast(msg, true);
+      leaveRoom(true);
+    }
   }
 }
 
@@ -399,6 +408,7 @@ async function leaveRoom(silent) {
   currentRoom = null;
   myTank = null;
   myMapId = null;
+  try { history.replaceState(null, '', 'online.html'); } catch (e) {}
   $('view-lobby').style.display = 'block';
   $('view-room').style.display = 'none';
   loadRoomList();

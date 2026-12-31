@@ -1341,6 +1341,7 @@ body{
         <span id="current-unit-info"></span>
         <span class="move-steps" id="move-steps-display">🚶步数:0</span>
         <span id="full-turn-display">回合:0</span>
+        <button class="btn btn-outline btn-sm" id="btn-online-exit" onclick="exitOnlineGame()" style="display:none;padding:4px 10px;min-height:30px;font-size:.72rem;white-space:nowrap;">🚪 退出本局</button>
       </div>
       <div id="canvas-container">
         <canvas id="game-canvas"></canvas>
@@ -9864,6 +9865,8 @@ async function onlineHostInit() {
     showOverlay('⚠️ 联机同步失败，正在自动重试…', 2200);
     retryOnlineSubmit(null, 0);
   }
+  // 整局持续轮询：轮到己方时也要监听对手是否退出本局
+  startOnlinePolling(false);
 }
 
 /* ---- guest 首次加载：轮询等待房主初始化完成 ---- */
@@ -9967,6 +9970,12 @@ async function onlinePollTick(initPhase) {
       showOnlineEnd(winner);
       return;
     }
+    // 对局中被任意一方退出：房间回到选坦克阶段 → 双方都回到房间
+    if (room.status === 'selecting') {
+      stopOnlinePolling();
+      onlineReturnToRoom('对方已退出本局，返回房间');
+      return;
+    }
 
     // 初始化阶段（房主还没上传 state）
     if (initPhase) {
@@ -9978,11 +9987,10 @@ async function onlinePollTick(initPhase) {
         onlineRunning = true;
         gameMode = 'online';
         enterOnlineBattle();
+        if (state.currentTeam !== OnlineState.myTeam) lockForOnlineWait();
         stopOnlinePolling();
-        if (state.currentTeam !== OnlineState.myTeam) {
-          lockForOnlineWait();
-          startOnlinePolling(false);
-        }
+        // 切到"整局持续轮询"，保证轮到己方时也能收到退出/重开消息
+        startOnlinePolling(false);
       }
       return;
     }
@@ -9994,7 +10002,6 @@ async function onlinePollTick(initPhase) {
       OnlineState.lastMoveCount = room.move_count;
 
       if (state.currentTeam === OnlineState.myTeam) {
-        stopOnlinePolling();
         inputLocked = false;
         updateGameUI();
         updateActionButtons();
@@ -10021,11 +10028,62 @@ function enterOnlineBattle() {
   }, 80);
 }
 
+/* ---- 联机对局中退出：结束本局，双方回到房间 ---- */
+async function exitOnlineGame() {
+  if (!onlineRunning || !OnlineState.roomId) return;
+  if (OnlineState.exiting) return;
+  if (!confirm('确定退出本局？对局将结束，双方返回房间。')) return;
+  OnlineState.exiting = true;
+  const btn = document.getElementById('btn-online-exit');
+  if (btn) { btn.disabled = true; btn.textContent = '退出中…'; }
+  const roomId = OnlineState.roomId;
+  try {
+    const res = await fetch('/api/online/exit-game', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({ roomId: roomId })
+    });
+    const data = await res.json().catch(function() { return {}; });
+    if (!res.ok || !data.success) {
+      showOverlay('退出失败：' + (data.error || ('HTTP ' + res.status)), 1800);
+      OnlineState.exiting = false;
+      if (btn) { btn.disabled = false; btn.textContent = '🚪 退出本局'; }
+      return;
+    }
+  } catch (e) {
+    OnlineState.exiting = false;
+    if (btn) { btn.disabled = false; btn.textContent = '🚪 退出本局'; }
+    showOverlay('退出失败：网络错误', 1800);
+    return;
+  }
+  onlineReturnToRoom('已退出对局，即将返回房间');
+}
+
+/* 结束本地对局状态并回到联机房间（online.html?room=...） */
+function onlineReturnToRoom(message) {
+  const roomId = OnlineState.roomId;
+  if (!roomId) return;
+  stopOnlinePolling();
+  if (OnlineState.syncRetryTimer) { clearTimeout(OnlineState.syncRetryTimer); OnlineState.syncRetryTimer = null; }
+  cleanupBattle();
+  stopRenderLoop();
+  try { AudioManager.stopAllMusic(); AudioManager.startMenuMusic(); } catch (e) {}
+  const target = 'online.html?room=' + encodeURIComponent(roomId);
+  if (message) {
+    showOverlay(message, 1200);
+    setTimeout(function() { window.location.href = target; }, 500);
+  } else {
+    window.location.href = target;
+  }
+}
+
 /* ---- 显示联机结算 ---- */
 function showOnlineEnd(winner) {
   if (OnlineState.ended) return;
   OnlineState.ended = true;
   stopRenderLoop();
+  const exitBtn = document.getElementById('btn-online-exit');
+  if (exitBtn) exitBtn.style.display = 'none';
   const myWin = (winner === OnlineState.myTeam);
   document.getElementById('settlement-title').textContent = myWin ? '🏆 你赢了！' : '💀 你输了';
   document.getElementById('settlement-stats').innerHTML =
@@ -10066,6 +10124,11 @@ async function startOnlineGame(roomId) {
     else { showOverlay('你不是房间成员', 2000); return; }
 
     if (room.status === 'ended') { showOnlineEnd(room.winner_team); return; }
+    if (room.status === 'selecting') {
+      // 房间处于选坦克阶段（例如对局刚被退出），直接去房间界面
+      window.location.href = 'online.html?room=' + encodeURIComponent(roomId);
+      return;
+    }
 
     // 已有 state：直接反序列化
     if (room.state_json) {
@@ -10076,10 +10139,8 @@ async function startOnlineGame(roomId) {
       onlineRunning = true;
       gameMode = 'online';
       enterOnlineBattle();
-      if (state.currentTeam !== OnlineState.myTeam) {
-        lockForOnlineWait();
-        startOnlinePolling(false);
-      }
+      if (state.currentTeam !== OnlineState.myTeam) lockForOnlineWait();
+      startOnlinePolling(false);
       return;
     }
 
@@ -10124,6 +10185,8 @@ function switchScreen(id) {
   if (ov) ov.classList.remove('show');
 
   if (id === 'screen-game') {
+    const exitBtn = document.getElementById('btn-online-exit');
+    if (exitBtn) exitBtn.style.display = onlineRunning ? 'inline-flex' : 'none';
     ISO.ready = false;
     requestAnimationFrame(function() {
       requestAnimationFrame(function() {
