@@ -11600,6 +11600,18 @@ function cleanupBattle() {
 /* ============================================================
    启动
 ============================================================ */
+/* ---- 移动端视口高度兜底：部分手机/内置浏览器不支持 100dvh ---- */
+function updateAppViewportHeight() {
+  const h = (window.visualViewport && window.visualViewport.height) ? window.visualViewport.height : window.innerHeight;
+  if (h > 0) document.documentElement.style.setProperty('--app-h', h + 'px');
+}
+updateAppViewportHeight();
+window.addEventListener('resize', updateAppViewportHeight);
+window.addEventListener('orientationchange', function() { setTimeout(updateAppViewportHeight, 200); });
+if (window.visualViewport && window.visualViewport.addEventListener) {
+  window.visualViewport.addEventListener('resize', updateAppViewportHeight);
+}
+
 init();
 
 /* 让 updateTrustButton 提前可用（上面 endTurn 会调用） */
