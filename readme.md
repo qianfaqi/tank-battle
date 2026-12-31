@@ -733,7 +733,7 @@ SELECT * FROM sessions WHERE expires_at > datetime('now');
 ## 十六、本地自动推送（Windows）
 
 - 在工作区（仓库根目录）中直接修改并保存文件后，约 5 秒内自动执行 `git add -A` → `git commit` → `git push` 到 `origin/main`。
-- 由当前用户的 Windows 启动项 `TankBattleAutoPush` 运行 `.autopush\autopush.ps1` 实现（脚本与日志在仓库根 `.autopush\` 下，已加入 `.gitignore`）。
+- 由当前用户的 Windows 启动项（启动文件夹 `TankBattleAutoPush.cmd` 与注册表 HKCU Run 项 `TankBattleAutoPush`）运行 `.autopush\autopush.ps1` 实现（脚本与日志在仓库根 `.autopush\` 下，已加入 `.gitignore`）。
 - 日志：`.autopush\autopush.log`。推送失败会记录并在 15 秒后重试；若远程有新提交，会自动 `git pull --rebase origin main` 后再推送。
 - 首次推送如缺少凭证，Git Credential Manager 会打开浏览器要求登录 GitHub；授权后凭证保存在 Windows 凭据管理器。
-- 停用：删除启动项中的 `TankBattleAutoPush.lnk` 即可（当前正在运行的监听进程可在任务管理器结束 `powershell.exe`）。
+- 停用：删除启动文件夹中的 `TankBattleAutoPush.cmd`、删除注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `TankBattleAutoPush` 值，并结束正在运行的监听 `powershell.exe` 进程。
