@@ -1,60 +1,95 @@
+// 登录：PBKDF2 校验（兼容旧 SHA-256 哈希并自动升级）+ 失败限流
+import { verifyPassword, passwordNeedsRehash, hashPassword, generateToken } from './_crypto.js';
+
 const INITIAL_TANKS = ['basic', 'armored_car'];
 
-async function hashPassword(password, salt) {
-  const encoder = new TextEncoder();
-  const data = encoder.encode(password + salt);
-  const hashBuffer = await crypto.subtle.digest('SHA-256', data);
-  const hashArray = Array.from(new Uint8Array(hashBuffer));
-  return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
-}
+/* 登录失败限流（按 IP+用户名，Worker 实例内存内；无状态 Workers 下属于尽力而为的额外防线） */
+const FAIL_LIMIT = 10;
+const FAIL_WINDOW_MS = 10 * 60 * 1000;
+const loginFails = new Map();
 
-function generateToken() {
-  const arr = new Uint8Array(32);
-  crypto.getRandomValues(arr);
-  return Array.from(arr).map(b => b.toString(16).padStart(2, '0')).join('');
+function rateKey(request, username) {
+  const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+  return ip + '|' + String(username || '').toLowerCase();
+}
+function getRate(key) {
+  const rec = loginFails.get(key);
+  if (!rec) return null;
+  if (Date.now() - rec.first > FAIL_WINDOW_MS) { loginFails.delete(key); return null; }
+  return rec;
+}
+function recordFail(key) {
+  const now = Date.now();
+  const rec = getRate(key);
+  if (!rec) {
+    if (loginFails.size > 5000) {
+      for (const [k, v] of loginFails) { if (now - v.first > FAIL_WINDOW_MS) loginFails.delete(k); }
+    }
+    loginFails.set(key, { first: now, count: 1 });
+    return 1;
+  }
+  rec.count++;
+  return rec.count;
 }
 
 export async function onRequestPost({ request, env }) {
   let body = {};
   try { body = await request.json(); } catch (e) {}
-  const { username, password } = body || {};
-
+  const username = body && body.username;
+  const password = body && body.password;
   if (!username || !password) {
     return Response.json({ error: '用户名和密码不能为空' }, { status: 400 });
   }
+  if (typeof username !== 'string' || typeof password !== 'string') {
+    return Response.json({ error: '参数格式不正确' }, { status: 400 });
+  }
 
-  // 查找用户
+  const key = rateKey(request, username);
+  const rec = getRate(key);
+  if (rec && rec.count >= FAIL_LIMIT) {
+    const retry = Math.max(1, Math.ceil((FAIL_WINDOW_MS - (Date.now() - rec.first)) / 1000));
+    return Response.json(
+      { error: '登录尝试过于频繁，请稍后再试' },
+      { status: 429, headers: { 'Retry-After': String(retry) } }
+    );
+  }
+
   const user = await env.DB.prepare(
     'SELECT id, username, password_hash, salt FROM users WHERE username = ?'
   ).bind(username).first();
-
   if (!user) {
+    recordFail(key);
     return Response.json({ error: '用户名或密码错误' }, { status: 401 });
   }
 
-  // 验证密码
-  const hash = await hashPassword(password, user.salt);
-  if (hash !== user.password_hash) {
+  const ok = await verifyPassword(password, user.salt, user.password_hash);
+  if (!ok) {
+    recordFail(key);
     return Response.json({ error: '用户名或密码错误' }, { status: 401 });
   }
+  loginFails.delete(key);
 
-  // 更新最后登录时间
+  // 旧版 SHA-256 哈希在登录成功后自动升级为 PBKDF2
+  if (passwordNeedsRehash(user.password_hash)) {
+    try {
+      const upgraded = await hashPassword(password, user.salt);
+      await env.DB.prepare('UPDATE users SET password_hash = ? WHERE id = ?').bind(upgraded, user.id).run();
+    } catch (e) {}
+  }
+
   await env.DB.prepare(
     `UPDATE users SET last_login = datetime('now') WHERE id = ?`
   ).bind(user.id).run();
 
-  // 创建新 token
   const token = generateToken();
   const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
   await env.DB.prepare(
     'INSERT INTO sessions (token, user_id, expires_at) VALUES (?, ?, ?)'
   ).bind(token, user.id, expiresAt).run();
 
-  // 读取存档（不存在则创建）
   let save = await env.DB.prepare(
     'SELECT unlocked_tanks, total_wins, total_losses, total_games, total_damage FROM user_saves WHERE user_id = ?'
   ).bind(user.id).first();
-
   if (!save) {
     const initialTanksStr = INITIAL_TANKS.join(',');
     await env.DB.prepare(

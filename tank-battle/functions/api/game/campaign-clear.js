@@ -25,7 +25,10 @@ export async function onRequestPost({ request, env }) {
 
   let body = {};
   try { body = await request.json(); } catch (e) {}
-  const levelIndex = parseInt(body.levelIndex, 10);
+  const levelIndex = parseInt(body && body.levelIndex, 10);
+  if (!isFinite(levelIndex) || levelIndex < 0 || levelIndex > 4) {
+    return Response.json({ error: '无效的关卡索引' }, { status: 400 });
+  }
 
   // 读取存档（不存在则创建）
   let save = await env.DB.prepare(
@@ -56,7 +59,8 @@ export async function onRequestPost({ request, env }) {
        WHERE user_id = ?`
     ).bind(newProgress, session.user_id).run();
   } catch (e) {
-    // 旧数据库没有 campaign_progress 字段 → 忽略
+    // 仅当旧数据库确实没有 campaign_progress 字段时忽略，其它错误照常抛出
+    if (!/no such column/i.test(String(e && e.message))) throw e;
   }
 
   const clearedCount = newProgress.split(',').filter(Boolean).length;

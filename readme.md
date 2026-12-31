@@ -1,156 +1,86 @@
-# 🎮 坦克大战 V7.2 — 2.5D 立体战场
+# 🎮 坦克大战 V2.1.0 — 2.5D 立体战场（单文件版 + 联机）
 
-一个纯前端 + Cloudflare 全栈的回合制坦克对战游戏，支持用户注册登录、坦克解锁、云存档与排行榜。
+纯前端 + Cloudflare Pages Functions + D1 的回合制坦克对战游戏：支持注册登录、坦克解锁、云存档、排行榜、人机对战、双人对战（同设备）与异步联机房间对战。
 
-> **本 README 目的**：为后续 AI 辅助开发提供完整上下文，任何新的对话只需附上本文件，即可快速理解项目全貌，无需重复解释。
-
----
+> 本 README 对应当前仓库（`tank-battle/` 为 Pages 站点根目录）。V2.1.0 是单文件版的前端版本号；2026-12-31 对全部代码做过一轮缺陷修复与安全加固（见文末「修复记录」）。
 
 ## 一、项目速览
 
 | 项目 | 说明 |
 |------|------|
 | 名称 | 坦克大战 (Tank Battle) |
-| 当前版本 | **V7.2** |
-| 类型 | 回合制 2.5D 坦克对战游戏 |
-| 前端 | 单文件 HTML（含 CSS + JS），Canvas 2D 绘制 |
-| 后端 | Cloudflare Pages Functions |
+| 当前版本 | **V2.1.0**（单文件前端） |
+| 类型 | 回合制 2.5D 坦克对战游戏 + 异步联机 |
+| 前端 | `tank-battle/index.html`（单文件，含 CSS + 内联 JS，Canvas 2D）+ `online.html` 联机大厅 + `admin.html` 管理后台 |
+| 后端 | Cloudflare Pages Functions（`functions/api/`） |
 | 数据库 | Cloudflare D1 (SQLite) |
-| 部署 | Cloudflare Pages（GitHub 集成） |
+| 部署 | GitHub → Cloudflare Pages 自动部署 |
 | 作者 | DeepSeek × 钱发麒 联合生成，龚兆琦设计 |
-| 起始版本 | V5.0（2026-08-30） |
-| 最新版本 | V7.2（2026-09-18） |
-
----
 
 ## 二、目录结构
 
 ```
-tank-battle/
-├── README.md
-├── index.html
-├── admin.html                         ← 新增
-├── wrangler.toml
-├── functions/
-│   └── api/
-│       ├── _middleware.js
-│       ├── auth/
-│       │   ├── register.js
-│       │   ├── login.js
-│       │   ├── me.js
-│       │   └── logout.js
-│       ├── game/
-│       │   ├── unlock.js
-│       │   ├── load.js
-│       │   └── campaign-clear.js      ← 新增
-│       ├── admin/                     ← 新增目录
-│       │   ├── _helpers.js
-│       │   ├── users.js
-│       │   └── user.js
-│       └── leaderboard.js
-└── migrations/
-    ├── 0001_init.sql
-    └── 0002_campaign.sql              ← 新增
+仓库根/
+├── readme.md
+├── .gitignore
+└── tank-battle/                     ← Cloudflare Pages 的 Root directory
+    ├── index.html                   游戏主页面（单文件，约 11,000 行内联 JS）
+    ├── online.html                  联机大厅（创建/加入房间、选坦克、开始）
+    ├── admin.html                   管理后台（需 ADMIN_KEY）
+    ├── wrangler.toml                Pages / D1 配置
+    ├── _headers                     Pages 响应头
+    ├── functions/
+    │   ├── _middleware.js           屏蔽 /migrations/、/wrangler.toml、/functions/ 静态访问
+    │   └── api/
+    │       ├── _middleware.js       CORS（admin 同源）+ 统一错误处理
+    │       ├── leaderboard.js
+    │       ├── auth/                _crypto.js, register.js, login.js, me.js, logout.js
+    │       ├── game/                unlock.js, load.js, campaign-clear.js
+    │       ├── online/              _auth.js, create.js, join.js, leave.js, list.js,
+    │       │                        room.js, select-tank.js, start.js, submit-state.js
+    │       └── admin/               _helpers.js, users.js, user.js
+    └── migrations/
+        ├── 0001_init.sql            users / user_saves / match_records / sessions
+        ├── 0002_campaign.sql        user_saves.campaign_progress
+        └── 0003_online.sql          online_rooms 联机房间表
 ```
 
-### 关键说明
+- 前端零依赖、零构建；游戏逻辑全在 `tank-battle/index.html` 的内联 `<script>` 中。
+- 联机大厅 `online.html` 负责建房/选坦克/选地图/开局；开局后跳到 `index.html?online=1&room=XXXX`，对局双方轮流上传完整战斗状态（`state_json`）。
+- 后端用文件路由：`functions/api/auth/login.js` → `/api/auth/login`。
 
-- **前端只有一个文件**：`index.html` 包含了 HTML、CSS、JS，没有构建步骤，没有 npm 依赖。
-- **后端用文件路由**：`functions/api/auth/login.js` 自动映射到 `/api/auth/login`。
-- **数据库表**：4 张表，见下方 SQL 结构。
-- **部署方式**：GitHub 推送 → Cloudflare Pages 自动构建部署。
-
----
-
-## 三、技术栈详解
-
-### 3.1 前端
+## 三、技术栈
 
 | 技术 | 用途 |
 |------|------|
-| 原生 HTML/CSS/JS | 无框架，无构建工具 |
-| Canvas 2D API | 游戏画面绘制（2.5D 投影） |
-| Web Audio API | 音效和背景音乐合成（无音频文件） |
-| localStorage | 存储登录 token |
-| fetch API | 调用后端 |
-
-**为什么不用框架？** 项目最初是单文件 HTML 游戏，保持"零依赖、零构建"的特点，方便直接部署和迭代。所有逻辑都写在 `index.html` 的 `<script>` 标签内。
-
-### 3.2 后端
-
-| 技术 | 用途 |
-|------|------|
+| 原生 HTML/CSS/JS + Canvas 2D | 前端与 2.5D 渲染 |
 | Cloudflare Pages Functions | Serverless 后端 API |
-| Cloudflare D1 | Serverless SQLite 数据库 |
-| Web Crypto API | 密码哈希（SHA-256 + salt） |
-| Bearer Token | 会话认证 |
-
-### 3.3 部署
-
-| 技术 | 用途 |
-|------|------|
-| GitHub | 代码托管 |
-| Cloudflare Pages | 静态托管 + 自动部署 |
-| Cloudflare Dashboard | 手动绑定 D1、查看数据库 |
-
-**没有使用**：npm、wrangler CLI、Node.js（可选，但非必须）。
-
----
+| Cloudflare D1 (SQLite) | 用户、存档、对局记录、联机房间 |
+| Web Crypto PBKDF2-SHA256 | 口令哈希（新账号；旧 SHA-256 哈希登录成功时自动升级） |
+| Bearer Token | 会话认证（7 天） |
 
 ## 四、部署方式（完整流程）
 
 ### 4.1 首次部署
 
-由于开发者环境可能禁止运行 npm/wrangler，本项目提供**纯网页操作**方案：
-
-1. **创建 D1 数据库**
-   - Cloudflare Dashboard → Storage & Databases → D1 → Create Database
-   - 数据库名：`tank-battle-db`
-
-2. **建表**
-   - D1 数据库页面 → Console 标签 → 粘贴 `migrations/0001_init.sql` 全部内容 → Execute
-
-3. **上传代码到 GitHub**
-   - 在 GitHub 新建仓库 `tank-battle`
-   - 通过网页上传所有文件（保留目录结构）
-
-4. **连接 Cloudflare Pages**
-   - Cloudflare Dashboard → Workers & Pages → Create → Pages → Connect to Git
-   - 选择 `tank-battle` 仓库
+1. **创建 D1 数据库**：Cloudflare Dashboard → Storage & Databases → D1 → Create Database，名称 `tank-battle-db`。
+2. **建表**：D1 数据库 → Console，**依次执行** `migrations/0001_init.sql`、`migrations/0002_campaign.sql`、`migrations/0003_online.sql` 的全部内容（少了 0003 联机接口会报 `no such table: online_rooms`）。
+3. **推送到 GitHub** 仓库 `tank-battle`（`main` 分支）。
+4. **连接 Cloudflare Pages**：Workers & Pages → Create → Pages → Connect to Git → 选择仓库。
    - Framework preset：**None**
-   - Build command：**`exit 0`**（关键！让 Pages 识别 `functions/` 目录）
-   - Build output directory：**留空**
-   - Root directory：**留空**
+   - Build command：**`exit 0`**（让 Pages 识别 `functions/`）
+   - Root directory：**`tank-battle`**（本仓库的页面与 Functions 都在这个子目录；按老文档留空会 404）
+   - Build output directory：留空（`wrangler.toml` 里 `pages_build_output_dir = "."`）
+5. **绑定 D1**：Pages 项目 → Settings → Functions → D1 database bindings，变量名 **`DB`**（必须大写），选择 `tank-battle-db`；绑定后 Retry deployment 生效。
+6. **配置管理员密钥**：Settings → Environment variables 增加 **`ADMIN_KEY`**（强随机字符串，用于 `/admin.html` 登录后台）；修改后需重新部署。
+7. **测试**：打开站点 → 注册/登录 → 进「联机对战」创建房间，另开一个浏览器/设备用另一账号加入；管理后台 `/admin.html` 输入 ADMIN_KEY。
 
-5. **绑定 D1**
-   - Pages 项目 → Settings → Functions → D1 database bindings
-   - Variable name：`DB`（必须大写）
-   - D1 database：`tank-battle-db`
-   - **绑定后必须重新部署才生效**（Deployments → Retry deployment）
-
-6. **测试**
-   - 打开 `https://你的项目.pages.dev`
-   - 注册账号 → 打开 D1 Console 执行 `SELECT * FROM users;` 应能看到新用户
+> `wrangler.toml` 中的 `database_id` 是当前项目的 D1 ID；更换数据库时需同步改成自己的 ID。`compatibility_date = "2026-09-18"`。
 
 ### 4.2 后续更新
 
-- 修改 GitHub 上的文件 → Cloudflare 自动重新部署
-- 若修改 `wrangler.toml` 中的绑定，需在 Dashboard 手动同步或重新部署
-
-### 4.3 wrangler.toml 内容
-
-```toml
-name = "tank-battle"
-compatibility_date = "2026-09-18"
-pages_build_output_dir = "."
-
-[[d1_databases]]
-binding = "DB"
-database_name = "tank-battle-db"
-database_id = "你的数据库ID（从 Dashboard 复制）"
-```
-
----
+- 推送 GitHub → Cloudflare Pages 自动重新部署。
+- 数据库结构变更（新增迁移文件）仍需在 D1 Console 手动执行一次。
 
 ## 五、数据库结构
 
@@ -159,8 +89,8 @@ database_id = "你的数据库ID（从 Dashboard 复制）"
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | id | INTEGER PK | 自增主键 |
-| username | TEXT UNIQUE | 用户名（3-20 字符） |
-| password_hash | TEXT | SHA-256(password + salt) 的 hex |
+| username | TEXT UNIQUE | 用户名（3-20 字符；仅中文/字母/数字/下划线/点/短横线） |
+| password_hash | TEXT | 新账号为 `pbkdf2$100000$<hex>`（PBKDF2-HMAC-SHA256 + salt）；旧账号为 SHA-256(password + salt) 的 hex，登录成功自动升级 |
 | salt | TEXT | 16 字节随机 hex |
 | created_at | TEXT | 创建时间 |
 | last_login | TEXT | 最后登录时间 |
@@ -274,6 +204,36 @@ const UNLOCK_ORDER = [
 **规则**：每次人机对战胜利，按稀有度加权随机从"未解锁坦克池"中抽取一辆。稀有度越高的坦克权重越低（权重 ≈ 10 - 稀有度 × 1.2）。
 
 ---
+
+
+### 6.5 联机接口 `/api/online/*`
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/online/create` | 创建房间（同一用户 30 分钟内有未完成房间会拒绝） |
+| POST | `/api/online/join` | `{roomId}` 加入房间（条件更新，防止并发占位） |
+| GET | `/api/online/list` | 活跃且未满的 selecting 房间列表 |
+| GET | `/api/online/room?id=XXXX[&state=1]` | 房间详情（成员限定）；`state=1` 才返回 `state_json`；超时 30 分钟自动 ended |
+| POST | `/api/online/leave` | 离开房间；选人阶段离开/解散，战斗中离开判负 |
+| POST | `/api/online/select-tank` | 房主：`{roomId, tank?, mapId?}`；客机：`{roomId, tank}`；服务端校验坦克已解锁与地图白名单 |
+| POST | `/api/online/start` | 房主开始游戏（双方必须都已选坦克） |
+| POST | `/api/online/submit-state` | 提交完整状态；仅轮到自己/房主初始化可提交；`current_team` 与 `winner` 由服务端按提交者阵营与基地血量推导，`move_count` 乐观锁防并发 |
+
+联机状态里的 `currentTeam`/`winner` 由服务端覆盖，前端以服务端返回的 `winner` 为准。
+
+### 6.6 管理接口 `/api/admin/*`
+
+- `GET /api/admin/users?q=&limit=`、`POST /api/admin/user`（`X-Admin-Key` 请求头，值与 `ADMIN_KEY` 比较）。
+- 仅允许同源访问（跨源 Origin 返回 403）；后台密钥只存在浏览器 sessionStorage，关闭标签页即失效。
+
+### 6.7 安全说明
+
+- 口令：PBKDF2-HMAC-SHA256（100000 次迭代）；旧账号登录后自动重算升级。
+- 登录失败限流：IP + 用户名维度，10 次/10 分钟（Worker 实例内存，尽力而为）。
+- 对局上报 `/api/game/unlock`：字段枚举/范围校验 + 同一用户 2 次上报至少间隔 1 秒；返回 `stats` 同时包含 `total_*` 与旧字段名。
+- 排行榜用户名输出统一 `escapeHtml`；用户名注册白名单限制字符集。
+- 中间件不再向客户端返回 `err.message` 详情；`/migrations/`、`/wrangler.toml`、`/functions/` 不可静态访问。
+- 对局结果与联机状态仍由客户端上报/上传，服务端做结构与回合校验但无法完全验证每一步战斗是否真实（单机排行榜仍可被客户端伪造战绩）。
 
 ## 七、前端架构
 
@@ -567,7 +527,7 @@ MAP_CONFIGS  // 数组，6 张地图：0号阵地、十字路口、楚河汉界�
 
 ### 10.3 密码哈希
 
-当前使用 Web Crypto API 的 SHA-256 + salt。**未使用 bcrypt**（因为 Cloudflare Workers 环境不原生支持）。
+当前使用 Web Crypto API **PBKDF2-HMAC-SHA256（100000 次迭代）+ 16 字节随机 salt**，存储格式 `pbkdf2$100000$<hex>`。旧账号的 SHA-256(password+salt) 哈希仍可校验，登录成功时自动升级为 PBKDF2。**未使用 bcrypt/Argon2**（Cloudflare Workers 原生 Web Crypto 不支持，PBKDF2 为原生替代）。
 
 ```javascript
 async function hashPassword(password, salt) {
@@ -729,6 +689,17 @@ SELECT * FROM sessions WHERE expires_at > datetime('now');
 > 这是一个名为"坦克大战"的回合制 2.5D 战棋游戏。前端是单文件 `index.html`（含 HTML/CSS/JS，Canvas 2D 绘制），后端是 Cloudflare Pages Functions，数据库是 Cloudflare D1。游戏支持双人对战和人机对战，有 13 种坦克、6 张地图、核弹/导弹/辐射等复杂机制。V7.2 加入了用户系统（注册/登录/云存档/坦克解锁/排行榜）。所有 API 在 `functions/api/` 下，数据库表结构见 `migrations/0001_init.sql`。请参考本 README 的详细说明进行迭代开发。
 
 ---
+
+## 十七、2026-12-31 修复记录（远程单文件版 + 联机）
+
+- 联机：修复 `online=1&room=` 进入对局后 `currentState` 从未置为 `GAME_PLAY` 导致不能操作/不渲染；删除未定义的 `renderOnlinePanel()` 调用；轮询补上 `&state=1` 才能收到 `state_json`。
+- 联机安全：`submit-state` 不再接受 `ended` 房间的提交；只允许轮到的玩家/房主初始化提交；回合归属与 `winner` 由服务端推导；`currentTeam` 被服务端覆盖；增加 `move_count` 乐观锁与状态大小/字段校验。
+- 联机一致性：`join` 改条件更新避免并发覆盖；`select-tank` 增加坦克已解锁校验与地图白名单，支持只更新地图；30 分钟不活动房间自动 `ended`；修复房主先选地图被默认写成 basic。
+- 联机前端：`onlineSubmitState` 返回结果并重试，失败后后台自动重试；结算提交改为 `await` 后再显示结算；`builder` 归属跨序列化恢复；`robot/missile/nuke` 反序列化不再回退成普通坦克；`digJustUsedThisTurn` 一并同步；`cleanupBattle` 清理轮询/定时器与联机状态。
+- 游戏逻辑：修复灼烧致死解引用 `u.pos`（为空）崩溃；修复超重型碾压焚火战车被死亡爆炸反杀后继续解引用 `u.pos`；AI 排序过滤死亡单位并给 `aiUrgencyScore` 加空值守卫；修复攻击/抛射/空射/治疗/建造的延迟结算期间可提前结束回合（加人类输入锁 + try/finally）；核弹攻击/辐射/核爆循环增加 `GAME_PLAY` 守卫且 `processNukePhase` 保存/恢复锁；删除核爆重复推送的辐射源；`triggerHQDestroy` 增加幂等守卫；`checkAutoSkip` 单定时器 + 回合校验；跳板等待改为所有单位每半回合统一递减；跳板确认/动画全程 await 保持锁定；跳板落点二次校验；人类治疗点击友军不再被“切换单位”拦截，且不能治疗敌方单位/HQ。
+- 安全：注册用户名字符白名单 + 前端排行榜 `escapeHtml` 修复存储型 XSS；PBKDF2 替换 SHA-256；登录失败限流；CORS 管理接口同源限制；500 不再泄露 `err.message`；排行榜 `limit` 夹取与 `winrate` 排序支持；`campaign-clear` 校验索引范围且不再吞掉所有 SQL 错误；`detectBackend` 离线时不再删除登录 token；登录/注册按钮防双击。
+- 文档：README 同步至当前单文件版 + 联机部署说明。
+
 
 ## 十六、本地自动推送（Windows）
 

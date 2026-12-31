@@ -1654,6 +1654,11 @@ function formatDamage(v) {
   if (Number.isInteger(v)) return v.toString();
   return parseFloat(v.toFixed(2)).toString();
 }
+function escapeHtml(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, function(c) {
+    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+  });
+}
 
 /* ============================================================
    1. 音频管理
@@ -2122,6 +2127,7 @@ let radiationSources = [];
 let autoSkipEnabled = false;
 let trustEnabled = { red: false, blue: false };
 let inputLocked = false;
+let pendingSettlements = 0; // 在途的延迟结算（攻击命中/治疗等），endTurn 需等待其完成
 let isEndingTurn = false;
 let nukeScreenShakeUntil = 0;
 let baseScreenShakeUntil = 0;
@@ -5245,11 +5251,16 @@ function checkAutoSkip() {
   if (gameMode === 'pve' && currentTeam === 'blue') return;
   if (trustEnabled[currentTeam]) return;
   const units = getCurrentUnits().filter(function(u) { return u.alive && !u.cfg.isNuke; });
-  if (!units.length) { showOverlay('⏭ 自动跳过', 900); setTimeout(endTurn, 500); return; }
-  if (units.every(function(u) { return isUnitExhausted(u); })) {
-    showOverlay('⏭ 自动跳过：无可用操作', 900);
-    setTimeout(endTurn, 500);
-  }
+  const shouldSkip = !units.length || units.every(function(u) { return isUnitExhausted(u); });
+  if (!shouldSkip) return;
+  showOverlay(units.length ? '⏭ 自动跳过：无可用操作' : '⏭ 自动跳过', 900);
+  const scheduledTeam = currentTeam;
+  if (checkAutoSkip._timer) clearTimeout(checkAutoSkip._timer);
+  checkAutoSkip._timer = setTimeout(function() {
+    checkAutoSkip._timer = null;
+    if (currentState !== 'GAME_PLAY' || currentTeam !== scheduledTeam || inputLocked || isEndingTurn) return;
+    endTurn();
+  }, 500);
 }
 
 /* ============================================================
@@ -5294,6 +5305,8 @@ async function executeMove(unit, row, col) {
       effects.push({ type: 'crush', row: row, col: col, startTime: performance.now(), duration: 600 });
       spawnDust(row, col, 14, '#8a7a5c');
       destroyUnit(targetUnit);
+      // 碾压焚火战车会触发死亡爆炸，可能把移动者一起炸死（pos 已被置 null）
+      if (!unit.alive || !unit.pos) return;
     }
     const fromRow = unit.pos.row, fromCol = unit.pos.col;
     const wasRiver = unit.isInRiver;
@@ -5389,9 +5402,12 @@ async function executeMove(unit, row, col) {
           drawGameCanvas(performance.now());
           if (autoSkipEnabled) checkAutoSkip();
         };
-        if (allyAtDest && !isAI) showConfirmJumpDialog().then(function(c) { proceed(c); });
-        else if (isAI) proceed(true);
-        else showJumpDialog(waitTurns).then(function(c) { proceed(c); });
+        // 等待玩家确认并 await 整个跳板流程，保持 inputLocked 直到动画/等待状态设置完成
+        let confirmed = false;
+        if (isAI) confirmed = true;
+        else if (allyAtDest) confirmed = await showConfirmJumpDialog();
+        else confirmed = await showJumpDialog(waitTurns);
+        await proceed(confirmed);
         updateGameUI();
         drawGameCanvas(performance.now());
         return;
@@ -5443,13 +5459,21 @@ function getJumpWaitTurns(unit) {
 
 async function runJumpAnim(unit, dest) {
   if (!unit || !unit.alive || !unit.pos) return;
+  if (!dest || dest.row < 0 || dest.row >= ROWS.length || dest.col < 0 || dest.col >= COLS ||
+      isBlocked(dest.row, dest.col) || (isCellBase(dest.row, dest.col) && !isBaseTank(unit)) ||
+      (isInRiverRange(dest.row, dest.col) && !canWalkOnRiver(unit))) {
+    unit.waitingJump = false; unit.jumpWaitTurns = 0; unit.jumpDest = null;
+    showOverlay('⚠️ 跳板落点已不可用，跳跃取消', 1400);
+    return;
+  }
+  const fromR = unit.pos.row, fromC = unit.pos.col;
   playTone(140, .2, 'triangle', .18);
   await sleep(180);
-  const fromR = unit.pos.row, fromC = unit.pos.col;
+  if (!unit.alive || !unit.pos) return;
   const occ = unit.team === 'red' ? 'red_tank' : 'blue_tank';
   const other = getUnitAt(dest.row, dest.col);
   if (other) {
-    if (isBaseTank(other)) { showOverlay('⚠️ 目的地是基地坦克，跳跃取消', 1400); return; }
+    if (isBaseTank(other)) { unit.waitingJump = false; unit.jumpWaitTurns = 0; unit.jumpDest = null; showOverlay('⚠️ 目的地是基地坦克，跳跃取消', 1400); return; }
     if (other.team === unit.team) {
       destroyUnit(other);
       showOverlay('💥 跳跃落地，己方单位被摧毁！', 1400);
@@ -5537,6 +5561,11 @@ function rollDamage(attacker, defender, basePower) {
 
 function executeAttack(attacker, target) {
   if (!attacker || !attacker.alive || !attacker.pos || attacker.attackCountLeft <= 0) return;
+  const humanLock = !aiIsAISide(attacker.team);
+  const releaseHumanLock = function() {
+    if (humanLock && currentState === 'GAME_PLAY' && !isEndingTurn) { inputLocked = false; updateActionButtons(); }
+  };
+  if (humanLock) { inputLocked = true; updateActionButtons(); }
   let power = attacker.cfg.attack;
   if (attacker.cfg.special === 'river_walker' && attacker.isInRiver) power += 1;
   if (attacker.cfg.id === 'siege_tank' && (target.type === 'hq' || target.type === 'terrain')) power *= 2;
@@ -5554,10 +5583,13 @@ function executeAttack(attacker, target) {
     if (attacker.anim) attacker.anim.recoil = 1;
     addFloatingText(target.row, target.col, 'MISS', '#7fffd4', 0);
     playMiss();
+    pendingSettlements++;
     setTimeout(function() {
-      updateGameUI();
-      drawGameCanvas(performance.now());
-      if (autoSkipEnabled) checkAutoSkip();
+      try {
+        updateGameUI();
+        drawGameCanvas(performance.now());
+        if (autoSkipEnabled) checkAutoSkip();
+      } finally { pendingSettlements = Math.max(0, pendingSettlements - 1); releaseHumanLock(); }
     }, 200);
     return;
   }
@@ -5568,6 +5600,7 @@ function executeAttack(attacker, target) {
     playMiss();
     updateGameUI();
     drawGameCanvas(performance.now());
+    releaseHumanLock();
     return;
   }
 
@@ -5620,7 +5653,9 @@ function executeAttack(attacker, target) {
 
   const hitDelay = isMelee ? 200 : isFlame ? 300 : (ammo === 'bullet' ? 120 : 250);
 
+  pendingSettlements++;
   setTimeout(function() {
+    try {
     if (isMiss) {
       if (dodged) showOverlay('💨 闪避！', 900);
       else { showOverlay('💨 未命中！', 900); playMiss(); }
@@ -5686,11 +5721,18 @@ function executeAttack(attacker, target) {
     updateGameUI();
     drawGameCanvas(performance.now());
     if (autoSkipEnabled) checkAutoSkip();
+    } finally {
+      pendingSettlements = Math.max(0, pendingSettlements - 1);
+      releaseHumanLock();
+    }
   }, hitDelay);
 }
 
 function performEmptyAttack(unit, row, col) {
   if (!unit || !unit.alive || !unit.pos || unit.attackCountLeft <= 0 || unit.cooldownRemaining > 0) return;
+  const humanLock = !aiIsAISide(unit.team);
+  const releaseHumanLock = function() { if (humanLock && currentState === 'GAME_PLAY' && !isEndingTurn) { inputLocked = false; updateActionButtons(); } };
+  if (humanLock) { inputLocked = true; updateActionButtons(); }
   unit.attackCountLeft--;
   const tdr = row - unit.pos.row, tdc = col - unit.pos.col;
   let tAngle = Math.atan2(tdr, tdc) * 180 / Math.PI;
@@ -5726,7 +5768,9 @@ function performEmptyAttack(unit, row, col) {
     meleeAnims.push({ row: unit.pos.row, col: unit.pos.col, targetR: row, targetC: col, startTime: performance.now(), duration: 400 });
   }
   const hitDelay = isMelee ? 200 : isFlame ? 300 : (ammo === 'bullet' ? 120 : 250);
+  pendingSettlements++;
   setTimeout(function() {
+    try {
     const t2 = gridData[row] && gridData[row][col] ? gridData[row][col].terrain : 'plain';
     if (isMelee) { playMeleeImpact(); effects.push({ type: 'melee_flash', row: row, col: col, startTime: performance.now(), duration: 400 }); }
     else if (isFlame) { playBurn(); effects.push({ type: 'flame_miss', row: row, col: col, startTime: performance.now(), duration: 400 }); }
@@ -5754,6 +5798,7 @@ function performEmptyAttack(unit, row, col) {
     updateGameUI();
     drawGameCanvas(performance.now());
     if (autoSkipEnabled) checkAutoSkip();
+    } finally { pendingSettlements = Math.max(0, pendingSettlements - 1); releaseHumanLock(); }
   }, hitDelay);
 }
 
@@ -5762,6 +5807,9 @@ function performEmptyAttack(unit, row, col) {
 ============================================================ */
 function executeArtillery(unit, row, col) {
   if (!unit || !unit.alive || !unit.pos || unit.attackCountLeft <= 0 || unit.cooldownRemaining > 0) return;
+  const humanLock = !aiIsAISide(unit.team);
+  const releaseHumanLock = function() { if (humanLock && currentState === 'GAME_PLAY' && !isEndingTurn) { inputLocked = false; updateActionButtons(); } };
+  if (humanLock) { inputLocked = true; updateActionButtons(); }
   unit.attackCountLeft--;
   const tdr = row - unit.pos.row, tdc = col - unit.pos.col;
   let tAngle = Math.atan2(tdr, tdc) * 180 / Math.PI;
@@ -5784,7 +5832,9 @@ function executeArtillery(unit, row, col) {
     });
   }
   projectiles.push({ type: 'artillery', fromR: unit.pos.row, fromC: unit.pos.col, toR: row, toC: col, team: unit.team, startTime: performance.now(), duration: 1000 });
+  pendingSettlements++;
   setTimeout(function() {
+    try {
     playExplosion();
     nukeScreenShakeUntil = Math.max(nukeScreenShakeUntil, performance.now() + 300);
     effects.push({ type: 'explosion_big', row: row, col: col, startTime: performance.now(), duration: 900 });
@@ -5874,6 +5924,7 @@ function executeArtillery(unit, row, col) {
     updateGameUI();
     drawGameCanvas(performance.now());
     if (autoSkipEnabled) checkAutoSkip();
+    } finally { pendingSettlements = Math.max(0, pendingSettlements - 1); releaseHumanLock(); }
   }, 1000);
 }
 
@@ -5906,12 +5957,12 @@ function canBuildAt(builder, row, col) {
   return false;
 }
 async function executeBuild(builder, row, col) {
-  if (builder.buildCountLeft <= 0) { showOverlay('⏳ 建造次数已用完', 1000); return; }
+  if (!builder || !builder.alive || !builder.pos || builder.buildCountLeft <= 0) { showOverlay('⏳ 建造次数已用完', 1000); return; }
   const cur = getCurrentUnits();
   let limit = 0, curCount = 0, label = '', childCfg = null, childKind = '', actionWord = '建造';
   if (builder.cfg.special === 'builder') {
     limit = builder.cfg.robotLimit;
-    curCount = cur.filter(function(u) { return u.cfg.isRobot && u.alive && u.builder; }).length;
+    curCount = cur.filter(function(u) { return u.cfg.isRobot && u.alive; }).length;
     label = '🤖 机器人';
     childCfg = Object.assign({}, ROBOT, {
       color: builder.team === 'red' ? '#e94560' : '#4da6ff',
@@ -5947,12 +5998,16 @@ async function executeBuild(builder, row, col) {
   if (!canBuildAt(builder, row, col)) { showOverlay('❌ 无法在此位置建造', 800); return; }
 
   const isAI = (gameMode === 'pve' && builder.team === 'blue') || trustEnabled[builder.team];
+  const humanLock = !isAI && !inputLocked;
+  if (humanLock) { inputLocked = true; updateActionButtons(); }
+  try {
   const aimDur = isAI ? 150 : 350;
   builder.aimAnim = { row: row, col: col, startTime: performance.now(), life: aimDur };
   if (childKind === 'robot') playTone(440, .12, 'triangle', .12, 660);
   else playTone(300, .15, 'sawtooth', .12, 600);
   await sleep(aimDur);
   builder.aimAnim = null;
+  if (currentState !== 'GAME_PLAY' || !builder.alive || !builder.pos) { showOverlay('⚠️ 建造已取消', 1000); return; }
   builder.buildCountLeft--;
 
   const child = new Unit(childCfg, builder.team, { row: row, col: col });
@@ -6008,13 +6063,19 @@ async function executeBuild(builder, row, col) {
     highlightedBuildCells = [];
   }
   if (autoSkipEnabled) checkAutoSkip();
+  } finally {
+    if (humanLock && currentState === 'GAME_PLAY') { inputLocked = false; updateActionButtons(); }
+  }
 }
 
 /* ============================================================
    39. 治疗
 ============================================================ */
 function executeHeal(healer, row, col, target) {
-  if (healer.attackCountLeft <= 0) return;
+  if (!healer || !healer.alive || !healer.pos || healer.attackCountLeft <= 0) return;
+  const humanLock = !aiIsAISide(healer.team);
+  const releaseHumanLock = function() { if (humanLock && currentState === 'GAME_PLAY' && !isEndingTurn) { inputLocked = false; updateActionButtons(); } };
+  if (humanLock) { inputLocked = true; updateActionButtons(); }
   const healAmt = healer.cfg.healAmount || 0.5;
   healer.attackCountLeft--;
   const tdr = row - healer.pos.row, tdc = col - healer.pos.col;
@@ -6026,10 +6087,13 @@ function executeHeal(healer, row, col, target) {
   playRepairBeam();
   healBeams.push({ fromR: healer.pos.row, fromC: healer.pos.col, toR: row, toC: col, mode: 'heal', startTime: performance.now(), duration: 500 });
   healBeams.push({ isBurst: true, row: row, col: col, startTime: performance.now() + 260, duration: 600 });
-  const isAllyHQ = (redHQ && redHQ.pos.row === row && redHQ.pos.col === col) || (blueHQ && blueHQ.pos.row === row && blueHQ.pos.col === col);
+  const teamHQ = healer.team === 'red' ? redHQ : blueHQ;
+  const isAllyHQ = !!(teamHQ && teamHQ.pos && teamHQ.pos.row === row && teamHQ.pos.col === col);
+  pendingSettlements++;
   setTimeout(function() {
+    try {
     if (isAllyHQ) {
-      const hq = (redHQ && redHQ.pos.row === row && redHQ.pos.col === col) ? redHQ : blueHQ;
+      const hq = healer.team === 'red' ? redHQ : blueHQ;
       if (hq && hq.hp > 0) {
         const before = hq.hp;
         hq.hp = Math.min(hq.maxHp, hq.hp + healAmt);
@@ -6038,7 +6102,7 @@ function executeHeal(healer, row, col, target) {
         if (actual > 0) addFloatingText(row, col, '+' + formatDamage(actual), '#7fffd4', 0);
         else addFloatingText(row, col, '满血', '#aaaaaa', 0);
       }
-    } else if (target && target.alive) {
+    } else if (target && target.alive && target.team === healer.team) {
       const before = target.hp;
       target.hp = Math.min(target.maxHp, target.hp + healAmt);
       const actual = target.hp - before;
@@ -6049,6 +6113,7 @@ function executeHeal(healer, row, col, target) {
     updateGameUI();
     drawGameCanvas(performance.now());
     if (autoSkipEnabled) checkAutoSkip();
+    } finally { pendingSettlements = Math.max(0, pendingSettlements - 1); releaseHumanLock(); }
   }, 300);
 }
 
@@ -6316,12 +6381,17 @@ function damageTerrainFromExplosion(row, col, dmg) {
 async function processNukePhase(team) {
   const units = team === 'red' ? redUnits : blueUnits;
   const nukes = units.filter(function(u) { return u.alive && u.cfg.isNuke; });
-  if (nukes.length > 0) { inputLocked = true; updateGameUI(); }
+  if (!nukes.length) { updateGameUI(); drawGameCanvas(performance.now()); return; }
+  const prevLocked = inputLocked;
+  inputLocked = true; updateGameUI();
+  try {
   for (const nuke of nukes) {
-    if (!nuke.alive) continue;
+    if (currentState !== 'GAME_PLAY') break;
+    if (!nuke.alive || !nuke.pos) continue;
     let exploded = false;
     for (let step = 0; step < nuke.cfg.speed; step++) {
-      if (exploded || !nuke.alive) break;
+      if (currentState !== 'GAME_PLAY') { exploded = true; break; }
+      if (exploded || !nuke.alive || !nuke.pos) break;
       const dirRad = nuke.direction * Math.PI / 180;
       const dr = Math.round(Math.sin(dirRad));
       const dc = Math.round(Math.cos(dirRad));
@@ -6351,7 +6421,9 @@ async function processNukePhase(team) {
       await sleep(300);
     }
   }
-  if (nukes.length > 0) { inputLocked = false; updateActionButtons(); }
+  } finally {
+    if (currentState === 'GAME_PLAY') { inputLocked = prevLocked; updateActionButtons(); }
+  }
   updateGameUI();
   drawGameCanvas(performance.now());
 }
@@ -6413,7 +6485,6 @@ async function triggerNukeExplosion(nuke, centerRow, centerCol) {
     }
   }
   destroyUnit(nuke);
-  radiationSources.push({ row: centerRow, col: centerCol, x: 3, team: nukeTeam, heldOnce: false });
   updateGameUI();
   drawGameCanvas(performance.now());
   if ((redHQ && redHQ.hp <= 0) || (blueHQ && blueHQ.hp <= 0)) {
@@ -6498,12 +6569,13 @@ function applyBurnTurnDamage() {
         else u.burnTurns = 0;
       }
     } else {
+      const burnRow = u.pos.row, burnCol = u.pos.col;
       u.hp -= 0.5;
-      addFloatingText(u.pos.row, u.pos.col, '-0.5', '#FF6B00', 0);
+      addFloatingText(burnRow, burnCol, '-0.5', '#FF6B00', 0);
       playBurn();
       if (u.hp <= 0) {
         destroyUnit(u);
-        effects.push({ type: 'explosion', row: u.pos.row, col: u.pos.col, startTime: performance.now(), duration: 620 });
+        effects.push({ type: 'explosion', row: burnRow, col: burnCol, startTime: performance.now(), duration: 620 });
       }
     }
   }
@@ -6556,6 +6628,7 @@ function applyFireTankSelfBurn() {
    44. 基地摧毁
 ============================================================ */
 async function triggerHQDestroy(team) {
+  if (currentState !== 'GAME_PLAY') return; // 幂等：同一局只触发一次结算
   currentState = 'GAME_OVER';
   inputLocked = true;
   const hq = team === 'red' ? redHQ : blueHQ;
@@ -6582,10 +6655,11 @@ async function triggerHQDestroy(team) {
   drawGameCanvas(performance.now());
   showOverlay('🏆 ' + (team === 'red' ? '蓝方' : '红方') + '胜利！', 1400);
   playVictory();
-  setTimeout(function() {
+  setTimeout(async function() {
     if (onlineRunning) {
       const winner = team === 'red' ? 'blue' : 'red';
-      onlineSubmitState(false, winner);
+      const res = await onlineSubmitState(false, winner);
+      if (res && !res.ok && res.error !== '还没轮到你') retryOnlineSubmit(winner, 0);
       showOnlineEnd(winner);
     } else {
       showSettlement();
@@ -6608,13 +6682,21 @@ async function endTurn() {
     showOverlay('⏳ 还没轮到你', 1000);
     return;
   }
+  // 还有在途的延迟结算（AI 的命中/抛射可能比 endTurn 晚）→ 稍后重试，避免伤害落到对方回合
+  if (pendingSettlements > 0) {
+    if (!endTurn._waitTimer) {
+      endTurn._waitTimer = setTimeout(function() { endTurn._waitTimer = null; endTurn(); }, 80);
+    }
+    return;
+  }
+  if (checkAutoSkip._timer) { clearTimeout(checkAutoSkip._timer); checkAutoSkip._timer = null; }
   isEndingTurn = true;
   inputLocked = true;
   updateActionButtons();
   try {
     if (checkWinCondition()) return;
 
-    for (const unit of getCurrentUnits()) {
+    for (const unit of redUnits.concat(blueUnits)) {
       if (!unit.alive || !unit.waitingJump) continue;
       unit.jumpWaitTurns--;
       if (unit.jumpWaitTurns <= 0) {
@@ -6767,7 +6849,11 @@ async function endTurn() {
     drawGameCanvas(performance.now());
 
     if (onlineRunning) {
-      await onlineSubmitState(false);
+      const submitResult = await onlineSubmitState(false);
+      if (submitResult && !submitResult.ok && submitResult.error !== '还没轮到你') {
+        showOverlay('⚠️ 联机同步失败，正在自动重试…', 2200);
+        retryOnlineSubmit(null, 0);
+      }
       if (currentTeam !== OnlineState.myTeam) {
         lockForOnlineWait();
         startOnlinePolling(false);
@@ -7904,6 +7990,7 @@ function aiIsAISide(team) {
   return trustEnabled[team] || (gameMode === 'pve' && team === 'blue');
 }
 function aiUrgencyScore(unit) {
+  if (!unit || !unit.alive || !unit.pos) return -1e9;
   let danger = 0;
   for (const eu of (unit.team === 'red' ? blueUnits : redUnits)) {
     if (!eu.alive || !eu.pos) continue;
@@ -7921,7 +8008,7 @@ async function aiTakeTurnForTrust() {
   aiRunning = true;
   devLog('[AI] ' + currentTeam + ' 方回合开始');
   try {
-    const snapshot = getCurrentUnits().slice();
+    const snapshot = getCurrentUnits().filter(function(u) { return u.alive && u.pos; });
     snapshot.sort(function(a, b) { return aiUrgencyScore(b) - aiUrgencyScore(a); });
     for (const unit of snapshot) {
       if (currentState !== 'GAME_PLAY' || inputLocked) return;
@@ -8031,7 +8118,8 @@ function handleMapClick(row, col) {
   const clickedUnit = getCurrentUnits().find(function(u) {
     return u.alive && u.pos && u.pos.row === row && u.pos.col === col && !u.isUnderground;
   });
-  if (clickedUnit && !clickedUnit.cfg.isNuke) {
+  const repairTargeting = !!(unit && unit.alive && selectedAction === 'attack' && unit.cfg.special === 'repair' && clickedUnit && clickedUnit !== unit);
+  if (clickedUnit && !clickedUnit.cfg.isNuke && !repairTargeting) {
     if (isUnitExhausted(clickedUnit) && clickedUnit !== currentUnit) {
       showOverlay('⚠️ 该单位本回合操作已用完', 800);
       return;
@@ -9219,8 +9307,7 @@ async function init() {
     } else if (backendAvailable) {
       await fetchUserInfo();
     } else {
-      authToken = null;
-      localStorage.removeItem('tank_token');
+      // 后端暂时不可用（离线/网络异常）时保留 token，下次能连上再恢复，不强制登出
       updateAuthUI();
     }
   }
@@ -9578,6 +9665,7 @@ function onlineSerialize() {
     isInRiver: !!u.isInRiver, hasMoved: !!u.hasMoved, wasKnockbacked: !!u.wasKnockbacked,
     respawnCountdown: u.respawnCountdown || 0, isNanoReviving: !!u.isNanoReviving,
     freshBuild: !!u.freshBuild, isPlayerPicked: !!u.isPlayerPicked,
+    digJustUsedThisTurn: !!u.digJustUsedThisTurn,
     builderType: u.builder ? (u.builder.cfg && u.builder.cfg.id) : null
   });
   return {
@@ -9604,7 +9692,8 @@ function onlineSerialize() {
 }
 
 function onlineDeserializeUnit(d, team) {
-  const cfg = TANK_CONFIGS.find(t => t.id === d.cfgId) || TANK_CONFIGS[0];
+  const cfg = TANK_CONFIGS.find(t => t.id === d.cfgId) ||
+    [ROBOT, MISSILE, NUKE].find(t => t.id === d.cfgId) || TANK_CONFIGS[0];
   const u = new Unit(cfg, team, d.pos ? { row: d.pos.row, col: d.pos.col } : null);
   Object.assign(u, {
     hp: d.hp, maxHp: d.maxHp, alive: d.alive,
@@ -9621,8 +9710,10 @@ function onlineDeserializeUnit(d, team) {
     direction: d.direction || 0,
     isInRiver: !!d.isInRiver, hasMoved: !!d.hasMoved, wasKnockbacked: !!d.wasKnockbacked,
     respawnCountdown: d.respawnCountdown || 0, isNanoReviving: !!d.isNanoReviving,
-    freshBuild: !!d.freshBuild, isPlayerPicked: !!d.isPlayerPicked
+    freshBuild: !!d.freshBuild, isPlayerPicked: !!d.isPlayerPicked,
+    digJustUsedThisTurn: !!d.digJustUsedThisTurn
   });
+  u._serializedBuilderType = d.builderType || null;
   if (d.pos) {
     initUnitAnim(u);
     u.anim.wx = d.pos.col;
@@ -9649,6 +9740,15 @@ function applyOnlineState(state) {
 
   redUnits = state.redUnits.map(d => onlineDeserializeUnit(d, 'red'));
   blueUnits = state.blueUnits.map(d => onlineDeserializeUnit(d, 'blue'));
+  // 恢复机器人/导弹/核弹与建造者的归属关系（builder）
+  for (const arr of [redUnits, blueUnits]) {
+    for (const u of arr) {
+      if (!u._serializedBuilderType) { delete u._serializedBuilderType; continue; }
+      const cands = arr.filter(x => x.cfg.id === u._serializedBuilderType);
+      u.builder = cands.find(x => x.alive) || cands[0] || null;
+      delete u._serializedBuilderType;
+    }
+  }
 
   for (const u of redUnits.concat(blueUnits)) {
     if (u.alive && u.pos && !u.isUnderground) {
@@ -9676,6 +9776,7 @@ function applyOnlineState(state) {
   highlightedCells = [];
   highlightedBuildCells = [];
   rangeDisplayUnit = null;
+  currentState = 'GAME_PLAY';
 
   ISO.ready = false;
   isoLayout();
@@ -9741,6 +9842,7 @@ async function onlineHostInit() {
   currentTeam = 'red';
   currentUnit = redUnits.find(u => u.alive && !u.cfg.isNuke) || redUnits[0] || null;
 
+  currentState = 'GAME_PLAY';
   switchScreen('screen-game');
   setTimeout(() => {
     isoLayout();
@@ -9753,7 +9855,11 @@ async function onlineHostInit() {
   }, 100);
 
   // 首次提交（move_count: 0 → 1）
-  await onlineSubmitState(false);
+  const initSubmit = await onlineSubmitState(false);
+  if (initSubmit && !initSubmit.ok && initSubmit.error !== '还没轮到你') {
+    showOverlay('⚠️ 联机同步失败，正在自动重试…', 2200);
+    retryOnlineSubmit(null, 0);
+  }
 }
 
 /* ---- guest 首次加载：轮询等待房主初始化完成 ---- */
@@ -9766,24 +9872,55 @@ async function onlineGuestWaitInit() {
 
 /* ---- 提交状态 ---- */
 async function onlineSubmitState(isInit, winnerOverride) {
-  if (!OnlineState.roomId) return;
+  if (!OnlineState.roomId) return { ok: false, error: 'no room' };
   const state = onlineSerialize();
   let winner = winnerOverride || null;
   if (!winner && currentState === 'GAME_OVER') {
     if (redHQ && redHQ.hp <= 0) winner = 'blue';
     else if (blueHQ && blueHQ.hp <= 0) winner = 'red';
   }
-  try {
-    const res = await fetch('/api/online/submit-state', {
-      method: 'POST',
-      headers: authHeaders(),
-      body: JSON.stringify({ roomId: OnlineState.roomId, state, winner })
-    });
-    const data = await res.json();
-    if (!data.success) devLog('[联机提交失败] ' + (data.error || '?'), 'err');
-  } catch (e) {
-    devLog('[联机提交失败] ' + (e && e.message ? e.message : e), 'err');
+  const payload = JSON.stringify({ roomId: OnlineState.roomId, state, winner });
+  let lastErr = '网络错误';
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const res = await fetch('/api/online/submit-state', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: payload
+      });
+      const data = await res.json().catch(function() { return {}; });
+      if (res.ok && data.success) {
+        if (typeof data.move_count === 'number' && data.move_count > OnlineState.lastMoveCount) {
+          OnlineState.lastMoveCount = data.move_count;
+        }
+        return { ok: true, winner: data.winner || null, status: data.status };
+      }
+      lastErr = data.error || ('HTTP ' + res.status);
+      devLog('[联机提交失败] ' + lastErr, 'err');
+      if (lastErr === '还没轮到你' || res.status === 403) return { ok: false, error: lastErr };
+    } catch (e) {
+      lastErr = (e && e.message) ? e.message : String(e);
+      devLog('[联机提交失败] ' + lastErr, 'err');
+    }
+    if (attempt < 2) await sleep(600 * (attempt + 1));
   }
+  return { ok: false, error: lastErr };
+}
+
+/* 提交失败后的后台重试（只在联网/房间仍有效时） */
+function retryOnlineSubmit(winnerOverride, attempt) {
+  attempt = attempt || 0;
+  if (!onlineRunning || !OnlineState.roomId || OnlineState.ended) return;
+  if (OnlineState.syncRetryTimer) return;
+  const delay = Math.min(1500 * (attempt + 1), 6000);
+  OnlineState.syncRetryTimer = setTimeout(async function() {
+    OnlineState.syncRetryTimer = null;
+    if (!onlineRunning || !OnlineState.roomId || OnlineState.ended) return;
+    const r = await onlineSubmitState(false, winnerOverride);
+    if (r.ok) return;
+    if (r.error === '还没轮到你') return; // 服务端已经收到过这次提交
+    retryOnlineSubmit(winnerOverride, attempt + 1);
+  }, delay);
 }
 
 /* ---- 锁定等待 ---- */
@@ -9814,7 +9951,7 @@ function stopOnlinePolling() {
 async function onlinePollTick(initPhase) {
   if (!OnlineState.roomId) { stopOnlinePolling(); return; }
   try {
-    const res = await fetch('/api/online/room?id=' + OnlineState.roomId, { headers: authHeaders() });
+    const res = await fetch('/api/online/room?id=' + encodeURIComponent(OnlineState.roomId) + '&state=1', { headers: authHeaders() });
     const data = await res.json();
     if (!data.room) { stopOnlinePolling(); showOverlay('房间已失效', 2000); return; }
     const room = data.room;
@@ -9867,6 +10004,7 @@ async function onlinePollTick(initPhase) {
 
 /* ---- 进入战斗（guest 已反序列化完成 / 房主初始化完成） ---- */
 function enterOnlineBattle() {
+  currentState = 'GAME_PLAY';
   switchScreen('screen-game');
   setTimeout(() => {
     ISO.ready = false;
@@ -10007,7 +10145,6 @@ function switchScreen(id) {
     }
     if (!EditorState.active) openEditor();
   }
-  if (id === 'screen-online') renderOnlinePanel();
   if (id === 'screen-campaign') {
     /* 战役占位屏，无内容渲染 */
   }
@@ -10537,6 +10674,7 @@ function backFromBaseSelect() {
    96. 开始游戏
 ============================================================ */
 function startGame() {
+  if (checkAutoSkip._timer) { clearTimeout(checkAutoSkip._timer); checkAutoSkip._timer = null; }
   currentState = 'GAME_PLAY';
   gameMap = finalMap;
   gridData = initGridData(finalMap);
@@ -10876,7 +11014,8 @@ async function detectBackend() {
       method: 'GET',
       headers: authToken ? { 'Authorization': 'Bearer ' + authToken } : {}
     });
-    if (res.status === 404 || res.status === 0) {
+    const ct = (res.headers && res.headers.get ? res.headers.get('content-type') : '') || '';
+    if (res.status === 404 || res.status === 0 || (ct && ct.indexOf('json') < 0)) {
       backendAvailable = false;
     } else {
       backendAvailable = true;
@@ -11060,6 +11199,19 @@ async function doLogin() {
   updateAuthUI();
   renderAuthStats();
 }
+
+/* 防止双击登录/注册按钮造成并发请求 */
+let authBusy = false;
+function guardAuth(fn) {
+  return async function() {
+    if (authBusy) return;
+    authBusy = true;
+    try { return await fn.apply(this, arguments); }
+    finally { authBusy = false; }
+  };
+}
+doLogin = guardAuth(doLogin);
+doRegister = guardAuth(doRegister);
 
 async function doLogout() {
   playClick();
@@ -11288,8 +11440,9 @@ async function switchLeaderboard(sortBy) {
         const isMe = currentUser && row.username === currentUser.username;
         return '<div class="lb-row ' + (isMe ? 'me' : '') + '">' +
           '<span class="medal">' + medal + '</span>' +
-          '<span class="name"' + (isMe ? ' style="color:var(--gold);font-weight:700;"' : '') + '>' + row.username + '</span>' +
-          '<span class="stats">🏆' + row.wins + ' | ⚔️' + (row.damage || 0).toFixed(0) + ' | 🎮' + row.games + '</span>' +
+          '<span class="name"' + (isMe ? ' style="color:var(--gold);font-weight:700;"' : '') + '>' + escapeHtml(row.username) + '</span>' +
+          '<span class="stats">🏆' + row.wins + ' | ⚔️' + (row.damage || 0).toFixed(0) + ' | 🎮' + row.games +
+            (sortBy === 'winrate' ? ' | 胜率' + Number(row.winrate || 0).toFixed(1) + '%' : '') + '</span>' +
           '</div>';
       }).join('');
       return;
@@ -11328,7 +11481,7 @@ async function switchLeaderboard(sortBy) {
     const isMe = currentUser && row.username === currentUser.username;
     return '<div class="lb-row ' + (isMe ? 'me' : '') + '">' +
       '<span class="medal">' + medal + '</span>' +
-      '<span class="name"' + (isMe ? ' style="color:var(--gold);font-weight:700;"' : '') + '>' + row.username + '</span>' +
+      '<span class="name"' + (isMe ? ' style="color:var(--gold);font-weight:700;"' : '') + '>' + escapeHtml(row.username) + '</span>' +
       '<span class="stats">🏆' + row.wins + ' | ⚔️' + (row.damage || 0).toFixed(0) + ' | 🎮' + row.games + ' | 胜率' + row.winrate.toFixed(0) + '%</span>' +
       '</div>';
   }).join('');
@@ -11394,6 +11547,17 @@ function showConfirm(message, onYes, onNo) {
    清理战斗
 ============================================================ */
 function cleanupBattle() {
+  if (checkAutoSkip._timer) { clearTimeout(checkAutoSkip._timer); checkAutoSkip._timer = null; }
+  if (typeof stopOnlinePolling === 'function') stopOnlinePolling();
+  if (typeof OnlineState !== 'undefined') {
+    if (OnlineState.syncRetryTimer) { clearTimeout(OnlineState.syncRetryTimer); OnlineState.syncRetryTimer = null; }
+    OnlineState.roomId = null;
+    OnlineState.myTeam = null;
+    OnlineState.running = false;
+    OnlineState.lastMoveCount = 0;
+    OnlineState.ended = false;
+    OnlineState.roomCache = null;
+  }
   redUnits = [];
   blueUnits = [];
   redHQ = null;

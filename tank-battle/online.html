@@ -276,7 +276,7 @@ function enterRoom(roomId) {
 async function refreshRoom() {
   if (!currentRoom) return;
   try {
-    const data = await api('/api/online/room?id=' + currentRoom.id);
+    const data = await api('/api/online/room?id=' + encodeURIComponent(currentRoom.id));
     if (!data.room) { toast('房间已关闭', true); leaveRoom(true); return; }
     const room = data.room;
     currentRoom = room;
@@ -368,9 +368,11 @@ async function selectMap(mapId) {
   myMapId = mapId;
   renderRoomControls(true, Object.assign({}, currentRoom, { map_id: mapId }));
   try {
+    const body = { roomId: currentRoom.id, mapId: mapId };
+    if (myTank) body.tank = myTank;
     await api('/api/online/select-tank', {
       method: 'POST',
-      body: JSON.stringify({ roomId: currentRoom.id, tank: myTank || currentRoom.host_tank || 'basic', mapId: mapId })
+      body: JSON.stringify(body)
     });
     toast('已选择地图');
   } catch (e) { toast(e.message, true); }

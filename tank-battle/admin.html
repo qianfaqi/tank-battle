@@ -162,9 +162,9 @@ const ALL_TANK_IDS = TANK_GROUPS.reduce((acc, g) => acc.concat(g.tanks.map(t => 
 const UNLOCKABLE_TANK_IDS = ALL_TANK_IDS.filter(id => id !== 'base_tank');
 
 const $ = id => document.getElementById(id);
-$('admin-key').value = localStorage.getItem('admin_key') || '';
+$('admin-key').value = sessionStorage.getItem('admin_key') || '';
 
-function saveKey(){ localStorage.setItem('admin_key', $('admin-key').value); toast('密钥已保存'); }
+function saveKey(){ sessionStorage.setItem('admin_key', $('admin-key').value); toast('密钥已保存（仅本次会话）'); }
 function getKey(){ return $('admin-key').value.trim(); }
 
 function toast(msg, isErr){
