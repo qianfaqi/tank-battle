@@ -727,3 +727,13 @@ SELECT * FROM sessions WHERE expires_at > datetime('now');
 ## 十五、快速参考：给 AI 助手的一句话说明
 
 > 这是一个名为"坦克大战"的回合制 2.5D 战棋游戏。前端是单文件 `index.html`（含 HTML/CSS/JS，Canvas 2D 绘制），后端是 Cloudflare Pages Functions，数据库是 Cloudflare D1。游戏支持双人对战和人机对战，有 13 种坦克、6 张地图、核弹/导弹/辐射等复杂机制。V7.2 加入了用户系统（注册/登录/云存档/坦克解锁/排行榜）。所有 API 在 `functions/api/` 下，数据库表结构见 `migrations/0001_init.sql`。请参考本 README 的详细说明进行迭代开发。
+
+---
+
+## 十六、本地自动推送（Windows）
+
+- 在工作区（仓库根目录）中直接修改并保存文件后，约 5 秒内自动执行 `git add -A` → `git commit` → `git push` 到 `origin/main`。
+- 由当前用户的 Windows 启动项 `TankBattleAutoPush` 运行 `.autopush\autopush.ps1` 实现（脚本与日志在仓库根 `.autopush\` 下，已加入 `.gitignore`）。
+- 日志：`.autopush\autopush.log`。推送失败会记录并在 15 秒后重试；若远程有新提交，会自动 `git pull --rebase origin main` 后再推送。
+- 首次推送如缺少凭证，Git Credential Manager 会打开浏览器要求登录 GitHub；授权后凭证保存在 Windows 凭据管理器。
+- 停用：删除启动项中的 `TankBattleAutoPush.lnk` 即可（当前正在运行的监听进程可在任务管理器结束 `powershell.exe`）。
