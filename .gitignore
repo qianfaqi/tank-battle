@@ -1,0 +1,11 @@
+# 本地自动推送工具/日志（不入库）
+.autopush/
+*.log
+
+# 常见本地/编辑器/部署产物
+node_modules/
+.wrangler/
+.dev.vars
+.DS_Store
+Thumbs.db
+__pycache__/
