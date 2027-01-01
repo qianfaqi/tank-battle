@@ -6,7 +6,9 @@ export async function onRequestGet({ request, env }) {
 
   const url = new URL(request.url);
   const roomId = String(url.searchParams.get('id') || '').toUpperCase();
-  const withState = url.searchParams.get('state') === '1';
+  // 默认返回 state_json：兼容仍在使用旧缓存页面、轮询时不带 state=1 的客户端。
+  // 大厅只需要房间元信息，可显式传 state=0 精简响应；对局页始终带 state=1。
+  const withState = url.searchParams.get('state') !== '0';
 
   const room = await env.DB.prepare('SELECT * FROM online_rooms WHERE id=?').bind(roomId).first();
   if (!room) return Response.json({ error: '房间不存在' }, { status: 404 });

@@ -9648,7 +9648,10 @@ const OnlineState = {
   lastMoveCount: 0,
   pollTimer: null,
   ended: false,
-  roomCache: null
+  roomCache: null,
+  waiting: false,      // guest 正在等待房主提交首份状态
+  waitStartedAt: 0,
+  lastSyncError: ''
 };
 
 /* ---- 序列化：把整份战斗状态打包上传 ---- */
@@ -9871,10 +9874,62 @@ async function onlineHostInit() {
 
 /* ---- guest 首次加载：轮询等待房主初始化完成 ---- */
 async function onlineGuestWaitInit() {
+  OnlineState.waiting = true;
+  OnlineState.waitStartedAt = Date.now();
+  OnlineState.lastSyncError = '';
   switchScreen('screen-online');
   const panel = document.getElementById('online-panel');
-  panel.innerHTML = '<div style="text-align:center;padding:40px;color:var(--dim);">等待房主初始化战斗...</div>';
+  panel.innerHTML =
+    '<div style="text-align:center;padding:40px 20px;color:var(--dim);">' +
+      '<div style="font-size:1rem;color:var(--text);">⏳ 等待房主初始化战斗...</div>' +
+      '<div id="online-wait-status" style="margin-top:10px;font-size:.82rem;color:var(--dim);">正在同步房主状态…</div>' +
+      '<div style="margin-top:18px;display:flex;gap:10px;justify-content:center;flex-wrap:wrap;">' +
+        '<button class="btn btn-outline btn-sm" onclick="retryOnlineWait()">🔄 重新同步</button>' +
+        '<button class="btn btn-outline btn-sm" onclick="cancelOnlineWait()">🚪 结束等待并返回房间</button>' +
+      '</div>' +
+    '</div>';
   startOnlinePolling(true);
+}
+
+function setOnlineWaitStatus(text) {
+  const el = document.getElementById('online-wait-status');
+  if (el) el.textContent = text;
+}
+
+/* 手动立即拉取一次，避免只能被动等待定时轮询 */
+function retryOnlineWait() {
+  if (!OnlineState.waiting) return;
+  OnlineState.lastSyncError = '';
+  setOnlineWaitStatus('正在重新同步房主状态…');
+  onlinePollTick(true);
+}
+
+/* 等待方兜底退出：正常复位房间后回选坦克页，避免一直被卡住 */
+async function cancelOnlineWait() {
+  if (!OnlineState.waiting || !OnlineState.roomId || OnlineState.exiting) return;
+  if (!confirm('确定结束等待？本局将取消，双方返回房间重新准备。')) return;
+  OnlineState.exiting = true;
+  setOnlineWaitStatus('正在结束等待…');
+  try {
+    const res = await fetch('/api/online/exit-game', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({ roomId: OnlineState.roomId })
+    });
+    const data = await res.json().catch(function() { return {}; });
+    if (!res.ok || !data.success) {
+      OnlineState.exiting = false;
+      setOnlineWaitStatus('结束等待失败：' + (data.error || ('HTTP ' + res.status)));
+      return;
+    }
+  } catch (e) {
+    OnlineState.exiting = false;
+    setOnlineWaitStatus('结束等待失败：网络错误');
+    return;
+  }
+  OnlineState.waiting = false;
+  OnlineState.exiting = false;
+  onlineReturnToRoom('已结束等待，即将返回房间');
 }
 
 /* ---- 提交状态 ---- */
@@ -9958,13 +10013,26 @@ function stopOnlinePolling() {
 async function onlinePollTick(initPhase) {
   if (!OnlineState.roomId) { stopOnlinePolling(); return; }
   try {
-    const res = await fetch('/api/online/room?id=' + encodeURIComponent(OnlineState.roomId) + '&state=1', { headers: authHeaders() });
-    const data = await res.json();
-    if (!data.room) { stopOnlinePolling(); showOverlay('房间已失效', 2000); return; }
+    const res = await fetch('/api/online/room?id=' + encodeURIComponent(OnlineState.roomId) + '&state=1', { headers: authHeaders(), cache: 'no-store' });
+    const data = await res.json().catch(function() { return {}; });
+    if (!res.ok || !data.room) {
+      const msg = data.error || ('HTTP ' + res.status);
+      OnlineState.lastSyncError = msg;
+      if (OnlineState.waiting) {
+        setOnlineWaitStatus('房间同步失败：' + msg + (res.status === 401 || res.status === 403 || res.status === 404 ? '' : '，正在自动重试…'));
+      }
+      if (res.status === 401 || res.status === 403 || res.status === 404) {
+        stopOnlinePolling();
+        showOverlay('无法获取房间：' + msg, 2200);
+      }
+      return;
+    }
     const room = data.room;
     OnlineState.roomCache = room;
+    OnlineState.lastSyncError = '';
 
     if (room.status === 'ended') {
+      OnlineState.waiting = false;
       stopOnlinePolling();
       const winner = room.winner_team || null;
       showOnlineEnd(winner);
@@ -9980,17 +10048,33 @@ async function onlinePollTick(initPhase) {
     // 初始化阶段（房主还没上传 state）
     if (initPhase) {
       if (room.state_json) {
-        const state = JSON.parse(room.state_json);
-        applyOnlineState(state);
+        let state;
+        try {
+          state = JSON.parse(room.state_json);
+          applyOnlineState(state);
+        } catch (e) {
+          OnlineState.lastSyncError = (e && e.message) ? e.message : String(e);
+          setOnlineWaitStatus('状态同步失败：' + OnlineState.lastSyncError + '（正在自动重试）');
+          devLog('[联机初始化状态处理失败] ' + OnlineState.lastSyncError, 'err');
+          return;
+        }
         OnlineState.lastMoveCount = room.move_count;
         OnlineState.running = true;
         onlineRunning = true;
         gameMode = 'online';
         enterOnlineBattle();
+        OnlineState.waiting = false;
         if (state.currentTeam !== OnlineState.myTeam) lockForOnlineWait();
         stopOnlinePolling();
         // 切到"整局持续轮询"，保证轮到己方时也能收到退出/重开消息
         startOnlinePolling(false);
+      } else {
+        const waited = Math.max(0, Math.floor((Date.now() - (OnlineState.waitStartedAt || Date.now())) / 1000));
+        if (waited >= 10) {
+          setOnlineWaitStatus('已等待 ' + waited + ' 秒，房主可能还未完成初始化。可点“重新同步”，或结束等待后重新开始。');
+        } else {
+          setOnlineWaitStatus('已连接房间，正在等待房主初始化战斗…');
+        }
       }
       return;
     }
@@ -10009,7 +10093,9 @@ async function onlinePollTick(initPhase) {
       }
     }
   } catch (e) {
-    devLog('[联机轮询] ' + (e && e.message ? e.message : e), 'warn');
+    OnlineState.lastSyncError = (e && e.message) ? e.message : String(e);
+    if (OnlineState.waiting) setOnlineWaitStatus('网络同步失败，正在自动重试…');
+    devLog('[联机轮询] ' + OnlineState.lastSyncError, 'warn');
   }
 }
 
@@ -10111,9 +10197,12 @@ async function startOnlineGame(roomId) {
   OnlineState.roomId = roomId;
   OnlineState.ended = false;
   OnlineState.lastMoveCount = 0;
+  OnlineState.waiting = false;
+  OnlineState.waitStartedAt = 0;
+  OnlineState.lastSyncError = '';
 
   try {
-    const res = await fetch('/api/online/room?id=' + roomId + '&state=1', { headers: authHeaders() });
+    const res = await fetch('/api/online/room?id=' + roomId + '&state=1', { headers: authHeaders(), cache: 'no-store' });
     const data = await res.json();
     if (!data.room) { showOverlay('房间不存在', 2000); return; }
     const room = data.room;
@@ -11624,6 +11713,10 @@ function cleanupBattle() {
     OnlineState.lastMoveCount = 0;
     OnlineState.ended = false;
     OnlineState.roomCache = null;
+    OnlineState.waiting = false;
+    OnlineState.waitStartedAt = 0;
+    OnlineState.lastSyncError = '';
+    OnlineState.exiting = false;
   }
   redUnits = [];
   blueUnits = [];

@@ -281,7 +281,8 @@ function enterRoom(roomId) {
 async function refreshRoom() {
   if (!currentRoom) return;
   try {
-    const data = await api('/api/online/room?id=' + encodeURIComponent(currentRoom.id));
+    // 大厅只展示房间信息，不需要体积较大的对局状态
+    const data = await api('/api/online/room?id=' + encodeURIComponent(currentRoom.id) + '&state=0');
     if (!data.room) { toast('房间已关闭', true); leaveRoom(true); return; }
     const room = data.room;
     currentRoom = room;

@@ -60,7 +60,7 @@
     │       │   ├── create.js       创建房间
     │       │   ├── join.js         加入房间（条件更新防并发）
     │       │   ├── list.js         房间列表
-    │       │   ├── room.js         房间详情（?state=1 返回状态）
+│       │   ├── room.js         房间详情（默认返回状态，state=0 精简）
     │       │   ├── leave.js        离开房间
     │       │   ├── select-tank.js  选择坦克 / 房主选择地图
     │       │   ├── start.js        房主开始战斗
@@ -253,7 +253,7 @@ database_id = "a76d41bf-d513-4210-a09d-110bd8644e33"
 | POST | `/api/online/create` | 创建房间（无 body）。会先把当前用户作为房主或加入者、仍处于 `selecting`/`playing` 的旧房间统一置为 `ended`（异常退出/断线残留不再阻塞新建），然后插入新房间。返回 `{success, roomId}`。 |
 | POST | `/api/online/join` | Body `{roomId}`。**原房间成员**（房主或 guest）可凭房间号重新进入自己未结束（selecting/playing，未过期）的房间，返回 `{success, roomId, rejoin:true, status}`；非成员只能加入未过期的 `selecting` 且无 guest 的房间，用条件 UPDATE（`WHERE status='selecting' AND guest_id IS NULL`）防并发覆盖，失败 409；`ended` → 400「房间已结束」，`playing` → 400「房间已开始」。 |
 | GET | `/api/online/list` | 列出 `selecting` 且 guest 为空、30 分钟内活跃的房间，按创建时间倒序最多 30 个。 |
-| GET | `/api/online/room?id=XXXX[&state=1]` | 仅房间成员可访问（403）。默认不返回 `state_json`；`state=1` 才返回完整状态。若房间非 ended 且 30 分钟未活动，会被自动置为 ended（winner 为空）。 |
+| GET | `/api/online/room?id=XXXX[&state=1\|&state=0]` | 仅房间成员可访问（403）。**默认返回 `state_json`**（兼容不带参数的旧版缓存页面）；`state=1` 同上；大厅可传 `state=0` 只取房间元信息。若房间非 ended 且 30 分钟未活动，会被自动置为 ended（winner 为空）。 |
 | POST | `/api/online/leave` | 离开房间：selecting 时 guest 离开清空 guest 字段，房主离开删除房间；playing 时离开判对方获胜并将房间置 ended。非成员返回 403。 |
 | POST | `/api/online/select-tank` | 房主：`{roomId, tank?, mapId?}`（可只更新其一）；成员：`{roomId, tank}`。校验：房间 selecting/未过期/是成员；tank 必须在 `ALL_UNLOCKABLE_TANKS` 且该用户 `user_saves.unlocked_tanks` 中已解锁（初始坦克始终可用）；mapId 必须是 6 张对战地图之一。返回 `{success:true}`。 |
 | POST | `/api/online/start` | 仅房主；房间须 selecting、未过期、guest 已加入、双方都已选坦克。成功后 status=playing、current_team=red、move_count=0、state_json=NULL、winner_team=NULL（乐观条件更新，冲突 409）。 |
@@ -535,6 +535,11 @@ database_id = "a76d41bf-d513-4210-a09d-110bd8644e33"
 ### 2027-01-01 修复：异常退出后无法再开房
 - 原因：异常退出（关闭页面/断线）留下的 `playing` 旧房间仍被 `create` 视为未完成而阻止新建，`join` 又只允许 `selecting` 房间加入，导致旧房间进不去、新房间开不了。
 - 修复：`create` 自动把当前用户名下所有 `selecting`/`playing` 旧房间置为 `ended` 后创建新房；`join` 允许原房间成员凭房间号重新进入自己未结束的房间（`rejoin:true`，可继续对局或回房间页）；`ended` 房间提示「房间已结束」，`playing` 非成员提示「房间已开始」；对局被关闭（无 winner）时结算标题改为「房间已关闭」而非「你输了」。
+
+### 2027-01-01 修复：加入者永远停在「等待房主初始化战斗」
+- 原因：服务端 `room` 接口此前默认删除 `state_json`，只有带 `&state=1` 才返回；旧版页面（尤其手机缓存）轮询时不带该参数，因此永远收不到房主提交的状态，一直停在等待页。
+- 修复：`room` 接口改为**默认返回完整状态**，旧缓存页面无需刷新即可正常开局；新大厅页显式传 `state=0` 保持精简；旧版/新版前端可混合对局。
+- 加固：所有 `/api/*` 响应统一 `Cache-Control: no-store`，对局页请求加 `cache:'no-store'`，避免浏览器或 CDN 返回过期房间状态；等待页增加实时同步提示、超过 10 秒提示、「重新同步」按钮，以及「结束等待并返回房间」兜底（调用 `exit-game` 复位房间，双方回房间重新准备），不再无限等待。
 
 ### 更早
 见「十二、版本历史」。

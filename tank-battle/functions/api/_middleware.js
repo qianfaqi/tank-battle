@@ -34,6 +34,9 @@ export async function onRequest(context) {
     newHeaders.set('Access-Control-Allow-Origin', allowOrigin);
     newHeaders.set('Access-Control-Allow-Headers', allowHeaders);
     newHeaders.append('Vary', 'Origin');
+    // 所有接口都与当前登录用户/实时对局状态相关，禁止浏览器或 CDN 缓存旧响应
+    newHeaders.set('Cache-Control', 'no-store');
+    newHeaders.set('Pragma', 'no-cache');
     return new Response(response.body, {
       status: response.status,
       statusText: response.statusText,
@@ -42,7 +45,12 @@ export async function onRequest(context) {
   } catch (err) {
     return new Response(JSON.stringify({ error: '服务器内部错误' }), {
       status: 500,
-      headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': allowOrigin },
+      headers: {
+        'Content-Type': 'application/json',
+        'Access-Control-Allow-Origin': allowOrigin,
+        'Cache-Control': 'no-store',
+        'Pragma': 'no-cache'
+      },
     });
   }
 }
