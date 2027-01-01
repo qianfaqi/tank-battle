@@ -11,9 +11,22 @@ export async function onRequestPost({ request, env }) {
 
   const room = await env.DB.prepare('SELECT * FROM online_rooms WHERE id=?').bind(roomId).first();
   if (!room) return Response.json({ error: '房间不存在' }, { status: 404 });
-  if (room.status !== 'selecting') return Response.json({ error: '房间已开始/已结束' }, { status: 400 });
+
+  const isMember = room.host_id === s.user_id || room.guest_id === s.user_id;
+
+  // 原房间成员（房主/加入者）凭房间号可以重新进入自己未结束的房间：
+  // selecting → 回到房间详情；playing → 前端直接回到对局
+  if (isMember) {
+    if (room.status === 'ended') return Response.json({ error: '房间已结束' }, { status: 400 });
+    if (isRoomExpired(room)) return Response.json({ error: '房间已过期' }, { status: 400 });
+    return Response.json({ success: true, roomId, rejoin: true, status: room.status });
+  }
+
+  // 非成员：只能加入空闲的选坦克阶段房间
+  if (room.status === 'ended') return Response.json({ error: '房间已结束' }, { status: 400 });
+  if (room.status === 'playing') return Response.json({ error: '房间已开始' }, { status: 400 });
+  if (room.status !== 'selecting') return Response.json({ error: '房间状态异常' }, { status: 400 });
   if (isRoomExpired(room)) return Response.json({ error: '房间已过期' }, { status: 400 });
-  if (room.host_id === s.user_id) return Response.json({ error: '不能加入自己的房间' }, { status: 400 });
   if (room.guest_id) return Response.json({ error: '房间已满' }, { status: 400 });
 
   // 条件更新避免并发加入相互覆盖：只有仍为 selecting 且 guest 为空时才写入

@@ -10085,7 +10085,7 @@ function showOnlineEnd(winner) {
   const exitBtn = document.getElementById('btn-online-exit');
   if (exitBtn) exitBtn.style.display = 'none';
   const myWin = (winner === OnlineState.myTeam);
-  document.getElementById('settlement-title').textContent = myWin ? '🏆 你赢了！' : '💀 你输了';
+  document.getElementById('settlement-title').textContent = winner ? (myWin ? '🏆 你赢了！' : '💀 你输了') : '🚪 房间已关闭';
   document.getElementById('settlement-stats').innerHTML =
     '<div><span>结果</span><span>' + (winner ? (myWin ? '胜利' : '失败') : '房间已关闭') + '</span></div>';
   const btnRow = document.getElementById('settlement-buttons');

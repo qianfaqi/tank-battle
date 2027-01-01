@@ -250,8 +250,8 @@ database_id = "a76d41bf-d513-4210-a09d-110bd8644e33"
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/api/online/create` | 创建房间（无 body）。同一用户 30 分钟内有未结束（selecting/playing）房间会返回 400 并带房间号；同时清理自己名下超时旧房间。返回 `{success, roomId}`。 |
-| POST | `/api/online/join` | Body `{roomId}`。校验房间存在、status=selecting、未过期、不是房主、尚无 guest；用条件 UPDATE（`WHERE status='selecting' AND guest_id IS NULL`）防并发覆盖，失败 409。 |
+| POST | `/api/online/create` | 创建房间（无 body）。会先把当前用户作为房主或加入者、仍处于 `selecting`/`playing` 的旧房间统一置为 `ended`（异常退出/断线残留不再阻塞新建），然后插入新房间。返回 `{success, roomId}`。 |
+| POST | `/api/online/join` | Body `{roomId}`。**原房间成员**（房主或 guest）可凭房间号重新进入自己未结束（selecting/playing，未过期）的房间，返回 `{success, roomId, rejoin:true, status}`；非成员只能加入未过期的 `selecting` 且无 guest 的房间，用条件 UPDATE（`WHERE status='selecting' AND guest_id IS NULL`）防并发覆盖，失败 409；`ended` → 400「房间已结束」，`playing` → 400「房间已开始」。 |
 | GET | `/api/online/list` | 列出 `selecting` 且 guest 为空、30 分钟内活跃的房间，按创建时间倒序最多 30 个。 |
 | GET | `/api/online/room?id=XXXX[&state=1]` | 仅房间成员可访问（403）。默认不返回 `state_json`；`state=1` 才返回完整状态。若房间非 ended 且 30 分钟未活动，会被自动置为 ended（winner 为空）。 |
 | POST | `/api/online/leave` | 离开房间：selecting 时 guest 离开清空 guest 字段，房主离开删除房间；playing 时离开判对方获胜并将房间置 ended。非成员返回 403。 |
@@ -531,6 +531,10 @@ database_id = "a76d41bf-d513-4210-a09d-110bd8644e33"
 - **移动端修复**：`#app` 高度加 `100%/100vh/100dvh/--app-h` 回退；JS `updateAppViewportHeight()` 监听 resize/orientationchange/visualViewport。修复旧手机浏览器因不支持 `100dvh` 导致底部导航跑到顶部、主界面空白的故障。
 - README 重写为当前单文件 + 联机版本的完整说明。
 - `.gitignore` 增加本地自动推送工具与调试临时文件忽略规则（`.autopush/`、`_edge_tmp/`、`_edge_cdp/`、`_mobile_test*.png`、`_cdp_*.mjs` 等）。
+
+### 2027-01-01 修复：异常退出后无法再开房
+- 原因：异常退出（关闭页面/断线）留下的 `playing` 旧房间仍被 `create` 视为未完成而阻止新建，`join` 又只允许 `selecting` 房间加入，导致旧房间进不去、新房间开不了。
+- 修复：`create` 自动把当前用户名下所有 `selecting`/`playing` 旧房间置为 `ended` 后创建新房；`join` 允许原房间成员凭房间号重新进入自己未结束的房间（`rejoin:true`，可继续对局或回房间页）；`ended` 房间提示「房间已结束」，`playing` 非成员提示「房间已开始」；对局被关闭（无 winner）时结算标题改为「房间已关闭」而非「你输了」。
 
 ### 更早
 见「十二、版本历史」。
